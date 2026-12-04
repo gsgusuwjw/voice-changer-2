@@ -1,0 +1,303 @@
+# voice-changer-2
+      - name: Add Shizuku virtual mic
+        run: |
+          D=app/src/main/java/com/example/voicemixer
+          mkdir -p app/src/main/aidl/com/example/voicemixer
+          cat > app/src/main/aidl/com/example/voicemixer/IMicService.aidl <<'EOF2'
+          package com.example.voicemixer;
+          import android.os.ParcelFileDescriptor;
+          interface IMicService {
+              void destroy() = 16777114;
+              String start(in ParcelFileDescriptor pipe, int uid) = 1;
+              void stop() = 2;
+          }
+          EOF2
+          cat > $D/MicService.kt <<'EOF2'
+          package com.example.voicemixer
+
+          import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.AudioTrack
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+          import kotlin.concurrent.thread
+          import kotlin.system.exitProcess
+
+          // Runs inside Shizuku's shell process
+          class MicService : IMicService.Stub() {
+              @Volatile private var go = false
+              private var policy: Any? = null
+              private var am: AudioManager? = null
+              private var ctx: Context? = null
+              private val INT = Int::class.javaPrimitiveType
+
+              private fun cl(n: String): Class<*> = Class.forName("android.media.audiopolicy." + n)
+
+              private fun sysCtx(): Context {
+                  ctx?.let { return it }
+                  val box = arrayOfNulls<Any>(2)
+                  val latch = CountDownLatch(1)
+                  Handler(Looper.getMainLooper()).post {
+                      try {
+                          val c = Class.forName("android.app.ActivityThread")
+                          val at = try { c.getMethod("systemMain").invoke(null) } catch (e: Throwable) { c.getMethod("currentActivityThread").invoke(null) }
+                          box[0] = c.getMethod("getSystemContext").invoke(at)
+                      } catch (e: Throwable) { box[1] = e }
+                      latch.countDown()
+                  }
+                  latch.await(8, TimeUnit.SECONDS)
+                  val r = box[0] as? Context ?: throw RuntimeException("No system context: " + box[1])
+                  ctx = r
+                  return r
+              }
+
+              private fun attempt(c: Context, a: AudioManager, uid: Int, flags: Int, mask: Int): AudioTrack {
+                  val rb = cl("AudioMixingRule\$Builder").getConstructor().newInstance()
+                  rb.javaClass.getMethod("setTargetMixRole", INT).invoke(rb, 1)
+                  val add = rb.javaClass.getMethod("addMixRule", INT, Any::class.java)
+                  for (src in intArrayOf(1, 5, 6, 7, 9)) {
+                      val ab = AudioAttributes.Builder()
+                      AudioAttributes.Builder::class.java.getMethod("setCapturePreset", INT).invoke(ab, src)
+                      add.invoke(rb, 2, ab.build())
+                  }
+                  rb.javaClass.getMethod("excludeMixRule", INT, Any::class.java).invoke(rb, 4, uid)
+                  val rule = rb.javaClass.getMethod("build").invoke(rb)!!
+                  val fmt = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(48000).setChannelMask(mask).build()
+                  val mb = cl("AudioMix\$Builder").getConstructor(rule.javaClass).newInstance(rule)
+                  mb.javaClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
+                  mb.javaClass.getMethod("setRouteFlags", INT).invoke(mb, flags)
+                  val mix = mb.javaClass.getMethod("build").invoke(mb)!!
+                  val pb = cl("AudioPolicy\$Builder").getConstructor(Context::class.java).newInstance(c)
+                  pb.javaClass.getMethod("addMix", mix.javaClass).invoke(pb, mix)
+                  pb.javaClass.getMethod("setLooper", Looper::class.java).invoke(pb, Looper.getMainLooper())
+                  val pol = pb.javaClass.getMethod("build").invoke(pb)!!
+                  policy = pol
+                  val r = AudioManager::class.java.getMethod("registerAudioPolicy", pol.javaClass).invoke(a, pol) as Int
+                  if (r != 0) throw RuntimeException("registerAudioPolicy returned " + r)
+                  return pol.javaClass.getMethod("createAudioTrackSource", mix.javaClass).invoke(pol, mix) as AudioTrack
+              }
+
+              private fun unreg() {
+                  val p = policy
+                  val a = am
+                  policy = null
+                  if (p == null || a == null) return
+                  try { AudioManager::class.java.getMethod("unregisterAudioPolicy", p.javaClass).invoke(a, p) } catch (_: Throwable) {}
+              }
+
+              override fun destroy() { stop(); exitProcess(0) }
+
+              override fun stop() { go = false; unreg() }
+
+              override fun start(pipe: ParcelFileDescriptor, uid: Int): String {
+                  stop()
+                  val errs = StringBuilder()
+                  try {
+                      val c = sysCtx()
+                      val a = c.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am = a
+                      for (mask in intArrayOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_OUT_MONO)) {
+                          for (flags in intArrayOf(2, 1)) {
+                              try {
+                                  val trk = attempt(c, a, uid, flags, mask)
+                                  go = true
+                                  trk.play()
+                                  val ins = ParcelFileDescriptor.AutoCloseInputStream(pipe)
+                                  thread {
+                                      val b = ByteArray(1920)
+                                      try {
+                                          while (go) {
+                                              val n = ins.read(b)
+                                              if (n <= 0) break
+                                              trk.write(b, 0, n)
+                                          }
+                                      } catch (_: Throwable) {}
+                                      try { trk.stop(); trk.release() } catch (_: Throwable) {}
+                                  }
+                                  return "OK: virtual mic active (route " + flags + ", mask " + mask + ")"
+                              } catch (e: Throwable) {
+                                  errs.append("[route " + flags + ", mask " + mask + "] " + (e.cause ?: e).toString().take(160) + "\n")
+                                  unreg()
+                              }
+                          }
+                      }
+                  } catch (e: Throwable) {
+                      errs.append((e.cause ?: e).toString().take(200))
+                  }
+                  return "FAILED:\n" + errs
+              }
+          }
+          EOF2
+          cat > $D/VirtualMic.kt <<'EOF2'
+          package com.example.voicemixer
+
+          import android.app.Activity
+          import android.content.ComponentName
+          import android.content.ServiceConnection
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.os.Process
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.io.OutputStream
+          import kotlin.concurrent.thread
+          import rikka.shizuku.Shizuku
+
+          object VirtualMic {
+              @Volatile var log = "Shizuku not connected yet"
+              @Volatile var active = false
+              private var svc: IMicService? = null
+              private var out: OutputStream? = null
+              private var pending = false
+              private var listening = false
+              private var bytes = ByteArray(2048)
+              private val args = Shizuku.UserServiceArgs(ComponentName("com.example.voicemixer", MicService::class.java.name))
+                  .processNameSuffix("mic").daemon(false).debuggable(false).version(1)
+              private val conn = object : ServiceConnection {
+                  override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
+                      svc = IMicService.Stub.asInterface(b)
+                      log = "Shizuku service connected"
+                      if (pending) enable()
+                  }
+                  override fun onServiceDisconnected(n: ComponentName?) {
+                      svc = null
+                      active = false
+                      log = "Shizuku service disconnected"
+                  }
+              }
+
+              private fun onResult(r: Int) {
+                  if (r == PackageManager.PERMISSION_GRANTED) bind() else log = "Shizuku permission denied"
+              }
+
+              private fun bind() {
+                  log = "Binding Shizuku service..."
+                  try { Shizuku.bindUserService(args, conn) } catch (e: Throwable) { log = "Bind error: " + e }
+              }
+
+              fun connect() {
+                  try {
+                      if (!Shizuku.pingBinder()) { log = "Shizuku is not running. Start it in the Shizuku app first."; return }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          if (!listening) { listening = true; Shizuku.addRequestPermissionResultListener { _, r -> onResult(r) } }
+                          log = "Asking Shizuku for permission..."
+                          Shizuku.requestPermission(77)
+                          return
+                      }
+                      bind()
+                  } catch (e: Throwable) { log = "Shizuku error: " + e }
+              }
+
+              fun enable() {
+                  thread {
+                      val s = svc
+                      if (s == null) { pending = true; connect() } else {
+                          pending = false
+                          try {
+                              val p = ParcelFileDescriptor.createPipe()
+                              val res = s.start(p[0], Process.myUid())
+                              p[0].close()
+                              if (res.startsWith("OK")) {
+                                  out = ParcelFileDescriptor.AutoCloseOutputStream(p[1])
+                                  active = true
+                              } else {
+                                  p[1].close()
+                              }
+                              log = res
+                          } catch (e: Throwable) { log = "Start error: " + e }
+                      }
+                  }
+              }
+
+              fun disable() {
+                  active = false
+                  try { out?.close() } catch (_: Throwable) {}
+                  out = null
+                  try { svc?.stop() } catch (_: Throwable) {}
+                  log = "Virtual mic off"
+              }
+
+              fun push(buf: ShortArray, n: Int) {
+                  val o = out ?: return
+                  if (!active) return
+                  if (bytes.size < n * 2) bytes = ByteArray(n * 2)
+                  for (i in 0 until n) {
+                      bytes[2 * i] = buf[i].toByte()
+                      bytes[2 * i + 1] = (buf[i].toInt() shr 8).toByte()
+                  }
+                  try { o.write(bytes, 0, n * 2) } catch (e: Throwable) { active = false; out = null; log = "Pipe closed: " + e }
+              }
+          }
+
+          object VirtualMicUi {
+              fun add(a: Activity, root: LinearLayout) {
+                  val st = TextView(a)
+                  st.setTextColor(Color.parseColor("#9A9BA0"))
+                  val c = Button(a)
+                  c.isAllCaps = false
+                  c.text = "Connect Shizuku"
+                  c.setOnClickListener { VirtualMic.connect() }
+                  val v = Button(a)
+                  v.isAllCaps = false
+                  fun paint() {
+                      v.text = if (VirtualMic.active) "B1 VIRTUAL MIC (Discord): ON" else "B1 VIRTUAL MIC (Discord): OFF"
+                      v.setBackgroundColor(Color.parseColor(if (VirtualMic.active) "#3DDC84" else "#3A3B40"))
+                      v.setTextColor(if (VirtualMic.active) Color.BLACK else Color.WHITE)
+                  }
+                  paint()
+                  v.setOnClickListener {
+                      if (VirtualMic.active) VirtualMic.disable() else VirtualMic.enable()
+                      paint()
+                  }
+                  root.addView(c)
+                  root.addView(v)
+                  root.addView(st)
+                  val h = Handler(Looper.getMainLooper())
+                  h.post(object : Runnable {
+                      override fun run() {
+                          st.text = VirtualMic.log
+                          paint()
+                          h.postDelayed(this, 400)
+                      }
+                  })
+              }
+          }
+          EOF2
+          cat >> app/build.gradle.kts <<'EOF2'
+          android { buildFeatures { aidl = true } }
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF2
+          python3 - <<'PY'
+          p = 'app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          prov = '<provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.example.voicemixer.shizuku" android:multiprocess="false" android:enabled="true" android:exported="true" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" /></application>'
+          assert '</application>' in s
+          s = s.replace('</application>', prov)
+          open(p, 'w').write(s)
+          p = 'app/src/main/java/com/example/voicemixer/MainActivity.kt'
+          s = open(p).read()
+          reps = [
+            ('if (monitor) trk.write(buf, 0, r)', 'VirtualMic.push(buf, r)\n if (monitor) trk.write(buf, 0, r)'),
+            ('root.addView(strips)', 'root.addView(strips)\n VirtualMicUi.add(this, root)'),
+            ('inDev?.let { rec.setPreferredDevice(it) }', '(inDev ?: usbMic())?.let { rec.setPreferredDevice(it) }'),
+            ('@Volatile var running = false', '@Volatile var running = false\n @Volatile var am: AudioManager? = null\n fun usbMic(): AudioDeviceInfo? = am?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET }'),
+            ('Engine.start()', 'Engine.am = getSystemService(AudioManager::class.java)\n Engine.start()'),
+          ]
+          for a, b in reps:
+              assert a in s, a
+              s = s.replace(a, b)
+          open(p, 'w').write(s)
+          PY
